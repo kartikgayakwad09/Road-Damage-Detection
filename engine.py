@@ -24,6 +24,9 @@ import shutil
 import time
 import math
 import subprocess
+import io
+import numpy as np
+from PIL import ImageOps
 import pandas as pd
 
 from pathlib import Path
@@ -197,7 +200,7 @@ aliases = {
 }
 
 extensions = {
-    ".jpg", ".jpeg", ".png", ".bmp", ".webp"
+    ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"
 }
 
 
@@ -275,7 +278,9 @@ def process_images(
     zip_file,
     confidence,
     job_root,
-    progress=lambda *args, **kwargs: None
+    progress=lambda *args, **kwargs: None,
+    imgsz=960,
+    tiled=False
 ):
 
     if verified is not True:
@@ -294,6 +299,7 @@ def process_images(
 
     image_paths = []
     gallery = []
+    evidence = []
     total_counts = Counter()
     csv_rows = []
     errors = []
@@ -398,22 +404,11 @@ def process_images(
         try:
 
             with Image.open(path) as img:
-
-                image = img.convert("RGB")
-
-            result = model.predict(
-                source=image,
-                conf=confidence,
-                imgsz=640,
-                device=device,
-                verbose=False
-            )[0]
-
-            output = result.plot(
-                labels=True,
-                conf=True,
-                line_width=2
-            )
+                image = ImageOps.exif_transpose(img).convert("RGB")
+            frame = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+            output, detections = detect_frame(frame, confidence, imgsz, tiled)
+            classes = [d[0] for d in detections]
+            scores = [d[1] for d in detections]
 
             save_path = output_dir / (
                 f"detected_{i+1}.jpg"
@@ -427,17 +422,14 @@ def process_images(
                 (str(save_path), path.name)
             )
 
-            classes = result.boxes.cls.tolist()
-
-            scores = result.boxes.conf.tolist()
-
             counts = Counter(
-                result.names[int(c)]
+                c
                 for c in classes
             )
 
             total_counts.update(counts)
 
+            evidence.append((path.name, jpeg_bytes(frame), jpeg_bytes(output)))
             successful += 1
 
             report += f"Image: {path.name}\n"
@@ -454,7 +446,7 @@ def process_images(
                 zip(classes, scores)
             ):
 
-                damage = result.names[int(cls)]
+                damage = cls
 
                 info = get_repair_info(damage)
 
@@ -570,7 +562,8 @@ def process_images(
         report,
         repair_report,
         df,
-        result_zip
+        result_zip,
+        evidence
     )
 
 
@@ -585,7 +578,9 @@ def process_video(
     confidence,
     processing_fps,
     job_root,
-    progress=lambda *args, **kwargs: None
+    progress=lambda *args, **kwargs: None,
+    imgsz=960,
+    tracker="botsort.yaml"
 ):
 
     if verified is not True:
@@ -664,7 +659,7 @@ def process_video(
 
     # Resize for faster processing
 
-    scale = min(1, 960 / max(width, height))
+    scale = min(1, 1600 / max(width, height))
 
     width = max(2, int(width * scale) // 2 * 2)
 
@@ -706,6 +701,8 @@ def process_video(
     tracked_damage = {}
 
     detection_records = []
+    evidence = []
+    first_pair = None
 
     frame_number = 0
 
@@ -742,9 +739,9 @@ def process_video(
             result = video_model.track(
                 source=frame,
                 persist=True,
-                tracker="bytetrack.yaml",
+                tracker=tracker,
                 conf=confidence,
-                imgsz=640,
+                imgsz=imgsz,
                 device=device,
                 verbose=False
             )[0]
@@ -760,6 +757,8 @@ def process_video(
             if boxes is not None:
 
                 total_frame_detections += len(boxes)
+
+            new_track = False
 
             # Track damage objects
 
@@ -779,6 +778,7 @@ def process_video(
 
                     if track_id not in tracked_damage:
 
+                        new_track = True
                         tracked_damage[track_id] = damage
 
                         total_counts[damage] += 1
@@ -833,6 +833,10 @@ def process_video(
                 2
             )
 
+            if first_pair is None:
+                first_pair = (f"Frame at {timestamp:.2f}s", jpeg_bytes(frame), jpeg_bytes(annotated_frame))
+            if len(evidence) < 12 and (new_track or (boxes is not None and len(boxes) and not evidence)):
+                evidence.append((f"Frame at {timestamp:.2f}s", jpeg_bytes(frame), jpeg_bytes(annotated_frame)))
             writer.write(annotated_frame)
 
             processed_frames += 1
@@ -1010,7 +1014,8 @@ def process_video(
         report,
         repair_report,
         df,
-        result_zip
+        result_zip,
+        evidence or ([first_pair] if first_pair else [])
     )
 
 
@@ -1018,3 +1023,42 @@ def process_video(
 # 13. CREATE PROFESSIONAL WEBSITE
 # =====================================================
 
+
+
+def jpeg_bytes(frame, max_side=1200):
+    h, w = frame.shape[:2]
+    scale = min(1, max_side / max(h, w))
+    if scale < 1:
+        frame = cv2.resize(frame, (max(1,int(w*scale)), max(1,int(h*scale))))
+    ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise RuntimeError("Could not encode evidence image")
+    return encoded.tobytes()
+
+@st.cache_resource
+def sliced_model():
+    from sahi import AutoDetectionModel
+    return AutoDetectionModel.from_pretrained(model_type="ultralytics", model_path=str(model_path), confidence_threshold=0.15, device=device, image_size=640)
+
+def detect_frame(frame, confidence=0.15, imgsz=960, tiled=False):
+    # Caller must hold inference_lock. SAHI is optional, intended for still images.
+    if tiled:
+        from sahi.predict import get_sliced_prediction
+        detector = sliced_model()
+        detector.confidence_threshold = confidence
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        prediction = get_sliced_prediction(rgb, detector, slice_height=640, slice_width=640,
+                                           overlap_height_ratio=0.25, overlap_width_ratio=0.25,
+                                           perform_standard_pred=True, postprocess_type="GREEDYNMM", verbose=0)
+        output = frame.copy()
+        detections = []
+        for obj in prediction.object_prediction_list:
+            x1,y1,x2,y2 = map(int,obj.bbox.to_xyxy())
+            label, score = obj.category.name, float(obj.score.value)
+            detections.append((label, score))
+            cv2.rectangle(output,(x1,y1),(x2,y2),(0,220,80),2)
+            cv2.putText(output,f"{label} {score:.2f}",(x1,max(15,y1-5)),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0,220,80),2)
+        return output, detections
+    result = model.predict(source=frame, conf=confidence, imgsz=imgsz, device=device, verbose=False)[0]
+    detections = [(result.names[int(c)], float(s)) for c,s in zip(result.boxes.cls.tolist(),result.boxes.conf.tolist())]
+    return result.plot(labels=True, conf=True, line_width=2), detections
